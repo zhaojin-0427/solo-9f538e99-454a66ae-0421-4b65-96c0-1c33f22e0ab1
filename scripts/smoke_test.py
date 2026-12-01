@@ -116,6 +116,63 @@ def main() -> int:
           (s["max_clockwise"], s["max_counterclockwise"]) == (240, 480),
           f"{s['max_clockwise']}/{s['max_counterclockwise']}")
 
+    # ---- 复盘：触线定位、读数冲突、证实轨迹（只读台账）----
+    code, s = call("POST", f"/api/sessions/{sid}/review", {"warning_angle": 0})
+    check("复盘 W=0 无触线笔号", code == 200 and s["possible_first_touch_seqs"] == [], str(s))
+    check("复盘 W=0 全程未触线可能", s["never_touched_possible"] is True)
+    check("复盘返回全部停点可行角", len(s["feasible_angles_by_seq"]) == 4)
+
+    code, s = call("POST", f"/api/sessions/{sid}/review", {"warning_angle": 45})
+    check("复盘 W=45 首次触线可能为第0笔",
+          code == 200 and s["possible_first_touch_seqs"] == [0], str(s))
+    check("复盘 W=45 仍可能全程未触线", s["never_touched_possible"] is True)
+
+    code, s = call("POST", f"/api/sessions/{sid}/review", {"warning_angle": 100})
+    check("复盘 W=100 首次触线可能为第1笔",
+          code == 200 and s["possible_first_touch_seqs"] == [1], str(s))
+
+    # 请求证实“首次触线=1”的轨迹
+    code, s = call("POST", f"/api/sessions/{sid}/review",
+                   {"warning_angle": 100, "first_touch_seq": 1})
+    check("触线结论可证实", code == 200 and s["conclusion_possible"] is True, str(s))
+    traj = s["witness_trajectory"]
+    check("轨迹覆盖交班到末笔共4点", traj is not None and [p["seq"] for p in traj] == [0, 1, 2, 3])
+    check("轨迹第1段触线、交班未触线",
+          traj[1]["touched_warning"] is True and traj[0]["touched_warning"] is False)
+    check("轨迹停点方位与台账一致", [p["heading"] for p in traj[1:]] == [170, 60, 300])
+
+    # 请求证实“全程未触线”（W=0）
+    code, s = call("POST", f"/api/sessions/{sid}/review",
+                   {"warning_angle": 0, "never_touched": True})
+    check("全程未触线可证实", code == 200 and s["conclusion_possible"] is True)
+    check("未触线轨迹无任何触线标记",
+          all(not p["touched_warning"] for p in s["witness_trajectory"]))
+
+    # 已被排除的结论：W=45 下请求首次触线=3（没有任何轨迹在第3段才首次触45）
+    code, s = call("POST", f"/api/sessions/{sid}/review",
+                   {"warning_angle": 45, "first_touch_seq": 3})
+    check("被排除结论返回 conclusion_possible=false 且无轨迹",
+          code == 200 and s["conclusion_possible"] is False and s["witness_trajectory"] is None,
+          str(s))
+
+    # 确认角与整串记录冲突 => 409，且台账不改动
+    code, s = call("POST", f"/api/sessions/{sid}/review",
+                   {"warning_angle": 0, "confirmation": {"seq": 1, "cumulative_angle": 0}})
+    check("确认角冲突返回 409", code == 409, f"got {code} {s}")
+    check("409 给出该笔原可能角供核对",
+          s.get("detail", {}).get("possible_angles_at_seq") == [-550, -190, 170, 530, 890],
+          str(s.get("detail")))
+    code, got = call("GET", f"/api/sessions/{sid}")
+    check("复盘只读：台账仍为 3 笔",
+          code == 200 and [r["seq"] for r in got["records"]] == [1, 2, 3])
+
+    # 非法入参
+    code, s = call("POST", f"/api/sessions/{sid}/review", {"warning_angle": 99999})
+    check("警戒角越界返回 422", code == 422, f"got {code}")
+    code, s = call("POST", f"/api/sessions/{sid}/review",
+                   {"warning_angle": 0, "first_touch_seq": 1, "never_touched": True})
+    check("互斥结论同时请求返回 422", code == 422, f"got {code}")
+
     with urllib.request.urlopen(BASE + "/docs", timeout=10) as resp:
         docs_html = resp.read().decode()
     check("/docs 可打开且使用本地 Swagger 资源",
